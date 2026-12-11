@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../controllers/checkin_controller.dart';
 import '../controllers/habit_controller.dart';
 import '../models/habit.dart';
+import '../services/user_profile_service.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_typography.dart';
 import '../widgets/empty_habits_view.dart';
@@ -33,10 +34,12 @@ class _HomeScreenState extends State<HomeScreen> {
     super.initState();
     controller.addListener(_onControllerUpdate);
     widget.checkInController?.addListener(_onControllerUpdate);
+    UserProfileService.shared.addListener(_onControllerUpdate);
   }
 
   @override
   void dispose() {
+    UserProfileService.shared.removeListener(_onControllerUpdate);
     widget.checkInController?.removeListener(_onControllerUpdate);
     controller.removeListener(_onControllerUpdate);
     super.dispose();
@@ -216,19 +219,23 @@ class _HomeScreenState extends State<HomeScreen> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Good morning, Elena',
-                    style: AppTypography.headlineLg(color: AppColors.onSurface),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    _formatDateTitle(controller.selectedDate),
-                    style: AppTypography.bodySm(color: AppColors.outline),
-                  ),
-                ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      UserProfileService.shared.greetingFor(DateTime.now()),
+                      style: AppTypography.headlineLg(color: AppColors.onSurface),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      _formatDateTitle(controller.selectedDate),
+                      style: AppTypography.bodySm(color: AppColors.outline),
+                    ),
+                  ],
+                ),
               ),
               if (archivedCount > 0)
                 TextButton.icon(

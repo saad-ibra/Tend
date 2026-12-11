@@ -46,3 +46,16 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Local AI model weights & native builds
+local_models/
+third_party/
+*.gguf
+*.ort
+*.onnx
+assets/models/*.bin
+assets/models/moonshine_base/
+build/native_host/
+build/native_android_arm64/
+android/app/.cxx/
+

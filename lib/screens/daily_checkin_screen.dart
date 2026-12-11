@@ -1,18 +1,23 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:speech_to_text/speech_to_text.dart' as stt;
+import 'package:flutter/services.dart';
 import '../controllers/checkin_controller.dart';
 import '../models/mood_energy_checkin.dart';
+import '../services/local_stt_service.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_typography.dart';
+import '../widgets/tend_live_waveform.dart';
 import '../widgets/tend_voice_button.dart';
 import 'checkin_history_screen.dart';
 
 class DailyCheckInScreen extends StatefulWidget {
   final CheckInController controller;
+  final LocalSttService? sttService;
 
   const DailyCheckInScreen({
     super.key,
     required this.controller,
+    this.sttService,
   });
 
   @override
@@ -25,10 +30,13 @@ class _DailyCheckInScreenState extends State<DailyCheckInScreen> {
   final Set<String> _selectedTags = {};
   final TextEditingController _noteController = TextEditingController();
 
-  final stt.SpeechToText _speechToText = stt.SpeechToText();
-  bool _isSpeechInitialized = false;
+  late final LocalSttService _sttService;
   bool _isVoiceRecording = false;
+  bool _isTranscribing = false;
   double _soundLevel = 0.0;
+  Duration _recordingElapsed = Duration.zero;
+  Timer? _recordingTimer;
+  String _sttStatusText = 'On-device ASR • Tap mic to speak';
 
   static const List<String> _availableTags = [
     'Sleep',
@@ -44,8 +52,9 @@ class _DailyCheckInScreenState extends State<DailyCheckInScreen> {
   @override
   void initState() {
     super.initState();
+    _sttService = widget.sttService ?? LocalSttService.shared;
     _initExistingCheckIn();
-    _initSpeechRecognizerQuietly();
+    _warmUpLocalStt();
   }
 
   void _initExistingCheckIn() {
@@ -58,87 +67,117 @@ class _DailyCheckInScreenState extends State<DailyCheckInScreen> {
     }
   }
 
-  Future<void> _initSpeechRecognizerQuietly() async {
+  Future<void> _warmUpLocalStt() async {
     try {
-      final available = await _speechToText.initialize(
-        onError: (val) => debugPrint('STT check-in error: ${val.errorMsg}'),
-        onStatus: (status) {
-          if (status == 'done' || status == 'notListening') {
-            if (mounted && _isVoiceRecording) {
-              setState(() {
-                _isVoiceRecording = false;
-                _soundLevel = 0.0;
-              });
-            }
-          }
-        },
-      );
-      if (mounted) {
-        setState(() => _isSpeechInitialized = available);
+      await _sttService.initialize();
+      if (mounted && !_isVoiceRecording && !_isTranscribing) {
+        setState(() {
+          _sttStatusText = 'On-device ${_sttService.activeEngineLabel} • Tap mic to speak';
+        });
       }
     } catch (e) {
-      debugPrint('Speech init quiet: $e');
+      debugPrint('Local STT warmup: $e');
     }
   }
 
   @override
   void dispose() {
-    _speechToText.stop();
+    _recordingTimer?.cancel();
+    if (_isVoiceRecording) {
+      _sttService.cancelRecording();
+    }
     _noteController.dispose();
     super.dispose();
   }
 
+  Future<void> _cancelVoiceReflection() async {
+    _recordingTimer?.cancel();
+    HapticFeedback.selectionClick();
+    setState(() {
+      _isVoiceRecording = false;
+      _soundLevel = 0.0;
+      _recordingElapsed = Duration.zero;
+      _sttStatusText = 'On-device ${_sttService.activeEngineLabel} • Tap mic to speak';
+    });
+    await _sttService.cancelRecording();
+  }
+
   Future<void> _toggleVoiceReflection() async {
+    if (_isTranscribing) return;
+
     if (_isVoiceRecording) {
-      await _speechToText.stop();
-      if (mounted) {
-        setState(() {
-          _isVoiceRecording = false;
-          _soundLevel = 0.0;
-        });
+      _recordingTimer?.cancel();
+      HapticFeedback.mediumImpact();
+      setState(() {
+        _isVoiceRecording = false;
+        _isTranscribing = true;
+        _soundLevel = 0.0;
+        _sttStatusText = 'Transcribing with ${_sttService.activeEngineLabel}...';
+      });
+      try {
+        final res = await _sttService.stopAndTranscribe(
+          onRefining: () {
+            if (mounted) {
+              setState(() => _sttStatusText = 'Polishing transcript locally with LLM...');
+            }
+          },
+        );
+        if (!mounted) return;
+        final spoken = res.text.trim();
+        if (spoken.isNotEmpty) {
+          final currentText = _noteController.text.trim();
+          setState(() {
+            _noteController.text = currentText.isEmpty ? spoken : '$currentText $spoken';
+            _sttStatusText = res.refinedByLlm
+                ? 'Transcribed (${res.latencyMs}ms) & polished (${res.refinementLatencyMs}ms)'
+                : 'Transcribed offline (${res.latencyMs}ms)';
+          });
+        } else {
+          setState(() => _sttStatusText = 'No speech detected • Tap mic to speak');
+        }
+      } catch (e) {
+        if (mounted) {
+          setState(() => _sttStatusText = 'Offline STT error: $e');
+        }
+      } finally {
+        if (mounted) setState(() => _isTranscribing = false);
       }
     } else {
-      if (!_isSpeechInitialized) {
-        _isSpeechInitialized = await _speechToText.initialize();
-      }
-
-      if (_isSpeechInitialized) {
-        setState(() => _isVoiceRecording = true);
-        try {
-          await _speechToText.listen(
-            onResult: (result) {
-              if (mounted) {
-                final currentText = _noteController.text.trim();
-                final spoken = result.recognizedWords.trim();
-                if (result.finalResult && spoken.isNotEmpty) {
-                  setState(() {
-                    _noteController.text = currentText.isEmpty
-                        ? spoken
-                        : '$currentText $spoken';
-                  });
-                }
-              }
-            },
-            onSoundLevelChange: (level) {
-              if (mounted) {
-                final norm = ((level + 6.0) / 14.0).clamp(0.0, 1.0);
-                setState(() => _soundLevel = norm);
-              }
-            },
-            listenFor: const Duration(minutes: 5),
-            pauseFor: const Duration(seconds: 10),
-            partialResults: true,
-            cancelOnError: false,
-            listenMode: stt.ListenMode.dictation,
-          );
-        } catch (e) {
-          debugPrint('STT listen error: $e');
-          setState(() => _isVoiceRecording = false);
-        }
-      } else {
+      try {
+        final started = await _sttService.startRecording(
+          onSoundLevel: (level) {
+            if (mounted && _isVoiceRecording) {
+              setState(() => _soundLevel = level);
+            }
+          },
+        );
         if (!mounted) return;
+        if (started) {
+          HapticFeedback.lightImpact();
+          _recordingTimer?.cancel();
+          setState(() {
+            _isVoiceRecording = true;
+            _soundLevel = 0.08;
+            _recordingElapsed = Duration.zero;
+            _sttStatusText = 'Listening locally • Tap mic again when finished';
+          });
+          _recordingTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+            if (mounted && _isVoiceRecording) {
+              setState(() {
+                _recordingElapsed += const Duration(milliseconds: 250);
+              });
+            }
+          });
+        } else {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('Microphone permission required for offline speech.')),
+          );
+        }
+      } catch (e) {
+        if (!mounted) return;
+        setState(() => _isVoiceRecording = false);
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Microphone permission or speech recognition unavailable.')),
+          SnackBar(content: Text('Offline microphone unavailable: $e')),
         );
       }
     }
@@ -146,7 +185,7 @@ class _DailyCheckInScreenState extends State<DailyCheckInScreen> {
 
   Future<void> _saveCheckIn() async {
     if (_isVoiceRecording) {
-      await _speechToText.stop();
+      await _toggleVoiceReflection();
     }
 
     await widget.controller.logCheckIn(
@@ -357,15 +396,27 @@ class _DailyCheckInScreenState extends State<DailyCheckInScreen> {
             ),
             const SizedBox(height: 12),
 
-            // Reflection Card with Preserved TendVoiceButton
-            Container(
+            // Reflection Card with Preserved TendVoiceButton + Live Waveform
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 220),
+              curve: Curves.easeOutCubic,
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
                 color: AppColors.surfaceContainerLowest,
                 borderRadius: BorderRadius.circular(16),
                 border: Border.all(
                   color: _isVoiceRecording ? AppColors.primary : AppColors.borderSubtle,
+                  width: _isVoiceRecording ? 1.4 : 1.0,
                 ),
+                boxShadow: _isVoiceRecording
+                    ? [
+                        BoxShadow(
+                          color: AppColors.primary.withValues(alpha: 0.12),
+                          blurRadius: 12,
+                          offset: const Offset(0, 4),
+                        ),
+                      ]
+                    : null,
               ),
               child: Column(
                 children: [
@@ -380,23 +431,93 @@ class _DailyCheckInScreenState extends State<DailyCheckInScreen> {
                       contentPadding: EdgeInsets.zero,
                     ),
                   ),
+                  AnimatedSize(
+                    duration: const Duration(milliseconds: 240),
+                    curve: Curves.easeOutCubic,
+                    child: _isVoiceRecording
+                        ? Container(
+                            margin: const EdgeInsets.only(top: 10),
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                            decoration: BoxDecoration(
+                              color: AppColors.surfaceContainer.withValues(alpha: 0.7),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: AppColors.primary.withValues(alpha: 0.25),
+                              ),
+                            ),
+                            child: Row(
+                              children: [
+                                const TendPulsingDot(),
+                                const SizedBox(width: 6),
+                                Text(
+                                  formatVoiceDuration(_recordingElapsed),
+                                  style: AppTypography.labelSm(color: AppColors.onSurface).copyWith(
+                                    fontFeatures: const [FontFeature.tabularFigures()],
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: TendLiveWaveform(
+                                    amplitude: _soundLevel,
+                                    isActive: true,
+                                    height: 26,
+                                    barCount: 24,
+                                  ),
+                                ),
+                                const SizedBox(width: 6),
+                                InkWell(
+                                  onTap: _cancelVoiceReflection,
+                                  borderRadius: BorderRadius.circular(8),
+                                  child: const Padding(
+                                    padding: EdgeInsets.all(4),
+                                    child: Icon(
+                                      Icons.close_rounded,
+                                      size: 18,
+                                      color: AppColors.outline,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        : (_isTranscribing
+                            ? Container(
+                                margin: const EdgeInsets.only(top: 10),
+                                child: const ClipRRect(
+                                  borderRadius: BorderRadius.all(Radius.circular(4)),
+                                  child: LinearProgressIndicator(
+                                    minHeight: 2.5,
+                                    color: AppColors.primary,
+                                    backgroundColor: AppColors.surfaceContainer,
+                                  ),
+                                ),
+                              )
+                            : const SizedBox.shrink()),
+                  ),
                   const Divider(color: AppColors.borderSubtle, height: 20),
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      Text(
-                        _isVoiceRecording
-                            ? 'Transcribing voice reflection...'
-                            : 'Tap mic to speak reflection',
-                        style: AppTypography.bodySm(
-                          color: _isVoiceRecording ? AppColors.primary : AppColors.outline,
+                      Expanded(
+                        child: Text(
+                          _sttStatusText,
+                          style: AppTypography.bodySm(
+                            color: (_isVoiceRecording || _isTranscribing)
+                                ? AppColors.primary
+                                : AppColors.outline,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
+                      const SizedBox(width: 10),
                       TendVoiceButton(
                         size: 46,
                         state: _isVoiceRecording
                             ? TendVoiceState.listening
-                            : TendVoiceState.idle,
+                            : (_isTranscribing
+                                ? TendVoiceState.processing
+                                : TendVoiceState.idle),
                         simulatedAmplitude: _isVoiceRecording ? _soundLevel : 0.0,
                         onTap: _toggleVoiceReflection,
                       ),

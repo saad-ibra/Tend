@@ -1,12 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'app_colors.dart';
 
 class AppTheme {
   static ThemeData get lightTheme {
     return ThemeData(
       useMaterial3: true,
+      fontFamily: 'Manrope',
       scaffoldBackgroundColor: AppColors.surface,
       colorScheme: const ColorScheme(
         brightness: Brightness.light,
@@ -28,10 +28,11 @@ class AppTheme {
         outline: AppColors.outline,
         outlineVariant: AppColors.outlineVariant,
       ),
-      textTheme: GoogleFonts.manropeTextTheme().apply(
-        bodyColor: AppColors.onSurface,
-        displayColor: AppColors.onSurface,
-      ),
+      textTheme: ThemeData.light().textTheme.apply(
+            fontFamily: 'Manrope',
+            bodyColor: AppColors.onSurface,
+            displayColor: AppColors.onSurface,
+          ),
       appBarTheme: const AppBarTheme(
         backgroundColor: AppColors.surface,
         surfaceTintColor: Colors.transparent,

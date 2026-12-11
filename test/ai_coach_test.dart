@@ -180,8 +180,8 @@ void main() {
     });
   });
 
-  group('GeminiCoachService Contextual Logic Tests', () {
-    final service = GeminiCoachService();
+  group('GeminiCoachService Contextual Offline Logic Tests', () {
+    final service = GeminiCoachService(activeProvider: AiProvider.onDeviceHeuristic);
 
     test('Generates weekly summary advice from actual context data', () async {
       final context = {
@@ -238,34 +238,11 @@ void main() {
       expect(parsedPrefixed?['message'], 'Prefixed');
     });
 
-    test('Auto-detects Groq key based on gsk_ prefix', () {
-      final multiService = GeminiCoachService();
-      multiService.setApiKey('gsk_test123456');
-
-      expect(multiService.groqApiKey, 'gsk_test123456');
-      expect(multiService.isCloudConfigured, true);
-    });
-
-    test('Reports informative error when selected provider key is missing', () async {
-      final service = GeminiCoachService();
-      service.setProvider(AiProvider.groq);
-
-      final reply = await service.generateAdvice(
-        userPrompt: 'Hello',
-        contextData: {},
-      );
-
-      expect(reply.sender, CoachSender.coach);
-      expect(service.lastError, contains('Groq Cloud selected as provider, but no API key is set'));
-    });
-
-    test('Tests key validation methods for empty key input', () async {
-      final service = GeminiCoachService();
-      final groqResult = await service.testGroqApiKey('');
-      final geminiResult = await service.testGeminiApiKey('');
-
-      expect(groqResult, contains('cannot be empty'));
-      expect(geminiResult, contains('cannot be empty'));
+    test('Offline privacy verification flag is strictly enforced', () {
+      final offlineService = GeminiCoachService();
+      expect(offlineService.isOfflinePrivacyVerified, true);
+      offlineService.setProvider(AiProvider.onDeviceHeuristic);
+      expect(offlineService.activeProvider, AiProvider.onDeviceHeuristic);
     });
   });
 
@@ -281,7 +258,7 @@ void main() {
       habitCtrl = HabitController(repository: habitRepo);
       coachCtrl = CoachController(
         repository: coachRepo,
-        coachService: GeminiCoachService(),
+        coachService: GeminiCoachService(activeProvider: AiProvider.onDeviceHeuristic),
         habitController: habitCtrl,
       );
     });

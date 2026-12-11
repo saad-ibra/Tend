@@ -1,19 +1,25 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../controllers/coach_controller.dart';
 import '../models/coach_action.dart';
 import '../models/coach_session.dart';
+import '../services/local_stt_service.dart';
 import '../theme/app_colors.dart';
 import '../theme/app_typography.dart';
 import '../widgets/coach_message_bubble.dart';
+import '../widgets/tend_live_waveform.dart';
 
 class CoachScreen extends StatefulWidget {
   final CoachController controller;
   final VoidCallback? onOpenProfile;
+  final LocalSttService? sttService;
 
   const CoachScreen({
     super.key,
     required this.controller,
     this.onOpenProfile,
+    this.sttService,
   });
 
   @override
@@ -23,6 +29,14 @@ class CoachScreen extends StatefulWidget {
 class _CoachScreenState extends State<CoachScreen> {
   final TextEditingController _textController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
+  late final LocalSttService _sttService;
+  bool _isVoiceRecording = false;
+  bool _isTranscribing = false;
+  bool _isRefiningTranscript = false;
+  double _soundLevel = 0.0;
+  Duration _recordingElapsed = Duration.zero;
+  Timer? _recordingTimer;
+  int? _lastSttLatencyMs;
 
   static const List<String> _quickPrompts = [
     'Weekly Summary',
@@ -34,16 +48,143 @@ class _CoachScreenState extends State<CoachScreen> {
   @override
   void initState() {
     super.initState();
+    _sttService = widget.sttService ?? LocalSttService.shared;
     widget.controller.addListener(_onControllerChange);
     widget.controller.loadConversation();
   }
 
   @override
   void dispose() {
+    _recordingTimer?.cancel();
+    if (_isVoiceRecording) {
+      _sttService.cancelRecording();
+    }
     widget.controller.removeListener(_onControllerChange);
     _textController.dispose();
     _scrollController.dispose();
     super.dispose();
+  }
+
+  Future<void> _startVoiceRecording() async {
+    if (widget.controller.isThinking || _isTranscribing || _isVoiceRecording) {
+      return;
+    }
+    try {
+      final started = await _sttService.startRecording(
+        onSoundLevel: (level) {
+          if (mounted && _isVoiceRecording) {
+            setState(() => _soundLevel = level);
+          }
+        },
+      );
+      if (!mounted) return;
+      if (started) {
+        HapticFeedback.lightImpact();
+        _recordingTimer?.cancel();
+        setState(() {
+          _isVoiceRecording = true;
+          _soundLevel = 0.08;
+          _recordingElapsed = Duration.zero;
+        });
+        _recordingTimer = Timer.periodic(const Duration(milliseconds: 250), (_) {
+          if (mounted && _isVoiceRecording) {
+            setState(() {
+              _recordingElapsed += const Duration(milliseconds: 250);
+            });
+          }
+        });
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Microphone permission required for offline voice input.'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (!mounted) return;
+      _recordingTimer?.cancel();
+      setState(() => _isVoiceRecording = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Offline microphone unavailable: $e')),
+      );
+    }
+  }
+
+  Future<void> _cancelVoiceRecording() async {
+    _recordingTimer?.cancel();
+    HapticFeedback.selectionClick();
+    setState(() {
+      _isVoiceRecording = false;
+      _soundLevel = 0.0;
+      _recordingElapsed = Duration.zero;
+    });
+    await _sttService.cancelRecording();
+  }
+
+  Future<void> _stopVoiceRecordingAndProcess({required bool autoSend}) async {
+    if (!_isVoiceRecording || _isTranscribing) return;
+    _recordingTimer?.cancel();
+    HapticFeedback.mediumImpact();
+    setState(() {
+      _isVoiceRecording = false;
+      _isTranscribing = true;
+      _isRefiningTranscript = false;
+      _soundLevel = 0.0;
+    });
+
+    try {
+      final res = await _sttService.stopAndTranscribe(
+        onRefining: () {
+          if (mounted) {
+            setState(() => _isRefiningTranscript = true);
+          }
+        },
+      );
+      if (!mounted) return;
+      _lastSttLatencyMs = res.latencyMs + res.refinementLatencyMs;
+      final spoken = res.text.trim();
+      setState(() {
+        _isTranscribing = false;
+        _isRefiningTranscript = false;
+      });
+      if (spoken.isNotEmpty) {
+        if (autoSend) {
+          await _handleSend(spoken);
+        } else {
+          final existing = _textController.text.trim();
+          final updated = existing.isEmpty ? spoken : '$existing $spoken';
+          _textController.text = updated;
+          _textController.selection = TextSelection.fromPosition(
+            TextPosition(offset: updated.length),
+          );
+        }
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('No speech detected. Please try again.')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Offline STT error: $e')),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isTranscribing = false;
+          _isRefiningTranscript = false;
+        });
+      }
+    }
+  }
+
+  Future<void> _toggleCoachMic() async {
+    if (_isVoiceRecording) {
+      await _stopVoiceRecordingAndProcess(autoSend: true);
+    } else {
+      await _startVoiceRecording();
+    }
   }
 
   void _onControllerChange() {
@@ -489,9 +630,10 @@ class _CoachScreenState extends State<CoachScreen> {
     final session = widget.controller.currentSession;
     final messages = widget.controller.messages;
     final isThinking = widget.controller.isThinking;
-    final isCloudConfigured = widget.controller.coachService.isCloudConfigured;
+    final isLocalLlmLoaded = widget.controller.coachService.isLocalLlmLoaded;
     final activeLabel = widget.controller.coachService.activeModelLabel;
     final lastApiError = widget.controller.coachService.lastError;
+    final lastLlmMs = widget.controller.coachService.lastLatencyMs;
 
     return Scaffold(
       backgroundColor: AppColors.surface,
@@ -697,75 +839,139 @@ class _CoachScreenState extends State<CoachScreen> {
           ),
           const SizedBox(height: 8),
 
-          // Model Name Indicator Bar (Moved to bottom near text box)
+          // Model Name & Offline Privacy Indicator Bar (Bottom near text box)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
             child: Row(
               children: [
-                InkWell(
-                  onTap: widget.onOpenProfile,
-                  borderRadius: BorderRadius.circular(10),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: isCloudConfigured
-                          ? AppColors.secondaryContainer.withValues(alpha: 0.5)
-                          : AppColors.surfaceContainer,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(
-                        color: isCloudConfigured
-                            ? AppColors.secondary.withValues(alpha: 0.3)
-                            : AppColors.borderSubtle,
-                        width: 0.8,
+                Flexible(
+                  child: InkWell(
+                    onTap: widget.onOpenProfile,
+                    borderRadius: BorderRadius.circular(10),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: isLocalLlmLoaded
+                            ? AppColors.secondaryContainer.withValues(alpha: 0.5)
+                            : AppColors.surfaceContainer,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: isLocalLlmLoaded
+                              ? AppColors.secondary.withValues(alpha: 0.3)
+                              : AppColors.borderSubtle,
+                          width: 0.8,
+                        ),
                       ),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          isCloudConfigured ? Icons.cloud_done_outlined : Icons.offline_bolt_outlined,
-                          size: 12,
-                          color: isCloudConfigured ? AppColors.onSecondaryContainer : AppColors.outline,
-                        ),
-                        const SizedBox(width: 4),
-                        Text(
-                          activeLabel,
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: isCloudConfigured ? AppColors.onSecondaryContainer : AppColors.outline,
-                          ),
-                        ),
-                        if (widget.onOpenProfile != null) ...[
-                          const SizedBox(width: 2),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
                           Icon(
-                            Icons.arrow_drop_down,
-                            size: 14,
-                            color: isCloudConfigured ? AppColors.onSecondaryContainer : AppColors.outline,
+                            Icons.shield_outlined,
+                            size: 12,
+                            color: isLocalLlmLoaded ? AppColors.onSecondaryContainer : AppColors.outline,
                           ),
+                          const SizedBox(width: 4),
+                          Flexible(
+                            child: Text(
+                              activeLabel,
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: isLocalLlmLoaded ? AppColors.onSecondaryContainer : AppColors.outline,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (widget.onOpenProfile != null) ...[
+                            const SizedBox(width: 2),
+                            Icon(
+                              Icons.arrow_drop_down,
+                              size: 14,
+                              color: isLocalLlmLoaded ? AppColors.onSecondaryContainer : AppColors.outline,
+                            ),
+                          ],
                         ],
-                      ],
+                      ),
                     ),
                   ),
                 ),
-                const Spacer(),
-                if (!isCloudConfigured && widget.onOpenProfile != null)
-                  GestureDetector(
-                    onTap: widget.onOpenProfile,
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Align(
+                    alignment: Alignment.centerRight,
                     child: Text(
-                      'Add Groq/Gemini key',
-                      style: AppTypography.bodySm(color: AppColors.primary).copyWith(
-                        fontSize: 11,
-                        decoration: TextDecoration.underline,
-                      ),
+                      lastLlmMs > 0
+                          ? '${_lastSttLatencyMs != null ? 'STT ${_lastSttLatencyMs}ms • ' : ''}LLM ${(lastLlmMs / 1000).toStringAsFixed(1)}s • Offline'
+                          : '100% On-Device • Zero Network',
+                      style: AppTypography.bodySm(color: AppColors.outline).copyWith(fontSize: 10.5),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                     ),
                   ),
+                ),
               ],
             ),
           ),
           const SizedBox(height: 6),
 
-          // Message Input Field Bar
+          // Animated Voice Processing Stage Banner
+          AnimatedSize(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            child: (_isTranscribing || _isRefiningTranscript)
+                ? Container(
+                    margin: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                    decoration: BoxDecoration(
+                      color: AppColors.secondaryContainer.withValues(alpha: 0.45),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(
+                        color: AppColors.primary.withValues(alpha: 0.25),
+                      ),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Row(
+                          children: [
+                            const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: AppColors.primary,
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                _isRefiningTranscript
+                                    ? 'Polishing grammar & removing fillers locally...'
+                                    : 'Transcribing locally with ${_sttService.activeEngineLabel}...',
+                                style: AppTypography.labelSm(color: AppColors.onSurface),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        const ClipRRect(
+                          borderRadius: BorderRadius.all(Radius.circular(4)),
+                          child: LinearProgressIndicator(
+                            minHeight: 2.5,
+                            color: AppColors.primary,
+                            backgroundColor: AppColors.surfaceContainer,
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
+
+          // Message Input Field Bar (smoothly morphs into Live Waveform Studio while recording)
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
             decoration: const BoxDecoration(
@@ -774,43 +980,170 @@ class _CoachScreenState extends State<CoachScreen> {
             ),
             child: SafeArea(
               top: false,
-              child: Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _textController,
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: isThinking ? null : (_) => _handleSend(),
-                      style: AppTypography.bodyMd(),
-                      decoration: InputDecoration(
-                        hintText: 'Ask your coach anything about your habits...',
-                        hintStyle: AppTypography.bodySm(color: AppColors.outline),
-                        filled: true,
-                        fillColor: AppColors.surfaceContainerLowest,
-                        contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(20),
-                          borderSide: const BorderSide(color: AppColors.borderSubtle),
+              child: AnimatedSwitcher(
+                duration: const Duration(milliseconds: 260),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                transitionBuilder: (child, anim) {
+                  return FadeTransition(
+                    opacity: anim,
+                    child: ScaleTransition(
+                      scale: Tween<double>(begin: 0.96, end: 1.0).animate(anim),
+                      child: child,
+                    ),
+                  );
+                },
+                child: _isVoiceRecording
+                    ? Container(
+                        key: const ValueKey('coach_recording_bar'),
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                        decoration: BoxDecoration(
+                          color: AppColors.surfaceContainerLowest,
+                          borderRadius: BorderRadius.circular(24),
+                          border: Border.all(
+                            color: AppColors.primary.withValues(alpha: 0.72),
+                            width: 1.3,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: AppColors.primary.withValues(alpha: 0.14),
+                              blurRadius: 12,
+                              offset: const Offset(0, 3),
+                            ),
+                          ],
                         ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(20),
-                          borderSide: const BorderSide(color: AppColors.borderSubtle),
+                        child: Row(
+                          children: [
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(
+                                Icons.close_rounded,
+                                color: AppColors.outline,
+                                size: 20,
+                              ),
+                              tooltip: 'Cancel recording',
+                              onPressed: _cancelVoiceRecording,
+                            ),
+                            const TendPulsingDot(),
+                            const SizedBox(width: 6),
+                            Text(
+                              formatVoiceDuration(_recordingElapsed),
+                              style: AppTypography.labelSm(color: AppColors.onSurface)
+                                  .copyWith(fontFeatures: const [FontFeature.tabularFigures()]),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: TendLiveWaveform(
+                                amplitude: _soundLevel,
+                                isActive: true,
+                                height: 28,
+                                barCount: 24,
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            IconButton(
+                              visualDensity: VisualDensity.compact,
+                              icon: const Icon(
+                                Icons.stop_rounded,
+                                color: AppColors.espresso,
+                                size: 22,
+                              ),
+                              tooltip: 'Stop & edit transcript',
+                              onPressed: () => _stopVoiceRecordingAndProcess(autoSend: false),
+                            ),
+                            Container(
+                              decoration: const BoxDecoration(
+                                color: AppColors.primaryContainer,
+                                shape: BoxShape.circle,
+                              ),
+                              child: IconButton(
+                                icon: const Icon(Icons.arrow_upward, color: Colors.white, size: 20),
+                                tooltip: 'Stop & send now',
+                                onPressed: () => _stopVoiceRecordingAndProcess(autoSend: true),
+                              ),
+                            ),
+                          ],
                         ),
+                      )
+                    : Row(
+                        key: const ValueKey('coach_idle_bar'),
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Container(
+                            decoration: BoxDecoration(
+                              color: AppColors.surfaceContainer,
+                              shape: BoxShape.circle,
+                              border: Border.all(color: AppColors.borderSubtle),
+                            ),
+                            child: IconButton(
+                              icon: _isTranscribing
+                                  ? const SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                        color: AppColors.primary,
+                                      ),
+                                    )
+                                  : const Icon(
+                                      Icons.mic_none_rounded,
+                                      color: AppColors.primary,
+                                      size: 20,
+                                    ),
+                              tooltip: 'Speak Offline (${_sttService.activeEngineLabel})',
+                              onPressed: (isThinking || _isTranscribing) ? null : _toggleCoachMic,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: TextField(
+                              controller: _textController,
+                              keyboardType: TextInputType.multiline,
+                              minLines: 1,
+                              maxLines: 6,
+                              textCapitalization: TextCapitalization.sentences,
+                              textInputAction: TextInputAction.newline,
+                              style: AppTypography.bodyMd(),
+                              decoration: InputDecoration(
+                                isDense: true,
+                                hintText: _isRefiningTranscript
+                                    ? 'Polishing transcript with LLM...'
+                                    : (_isTranscribing
+                                        ? 'Transcribing audio...'
+                                        : 'Ask your coach anything about your habits...'),
+                                hintStyle: AppTypography.bodySm(color: AppColors.outline),
+                                filled: true,
+                                fillColor: AppColors.surfaceContainerLowest,
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 16,
+                                  vertical: 11,
+                                ),
+                                border: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(20),
+                                  borderSide: const BorderSide(color: AppColors.borderSubtle),
+                                ),
+                                enabledBorder: OutlineInputBorder(
+                                  borderRadius: BorderRadius.circular(20),
+                                  borderSide: const BorderSide(color: AppColors.borderSubtle),
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Container(
+                            decoration: const BoxDecoration(
+                              color: AppColors.primaryContainer,
+                              shape: BoxShape.circle,
+                            ),
+                            child: IconButton(
+                              icon: const Icon(Icons.arrow_upward, color: Colors.white, size: 20),
+                              onPressed: (isThinking || _isTranscribing)
+                                  ? null
+                                  : () => _handleSend(),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Container(
-                    decoration: const BoxDecoration(
-                      color: AppColors.primaryContainer,
-                      shape: BoxShape.circle,
-                    ),
-                    child: IconButton(
-                      icon: const Icon(Icons.arrow_upward, color: Colors.white, size: 20),
-                      onPressed: isThinking ? null : () => _handleSend(),
-                    ),
-                  ),
-                ],
               ),
             ),
           ),

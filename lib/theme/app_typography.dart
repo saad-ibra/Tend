@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:google_fonts/google_fonts.dart';
 import 'app_colors.dart';
 
 class AppTypography {
-  // Headlines - Newsreader
+  // Headlines - Newsreader (Bundled offline)
   static TextStyle headlineXl({Color color = AppColors.onSurface}) {
-    return GoogleFonts.newsreader(
+    return TextStyle(
+      fontFamily: 'Newsreader',
       fontSize: 36,
       fontWeight: FontWeight.w400,
       height: 1.2,
@@ -15,7 +15,8 @@ class AppTypography {
   }
 
   static TextStyle headlineLg({Color color = AppColors.onSurface}) {
-    return GoogleFonts.newsreader(
+    return TextStyle(
+      fontFamily: 'Newsreader',
       fontSize: 28,
       fontWeight: FontWeight.w400,
       height: 1.25,
@@ -25,7 +26,8 @@ class AppTypography {
   }
 
   static TextStyle headlineMd({Color color = AppColors.onSurface}) {
-    return GoogleFonts.newsreader(
+    return TextStyle(
+      fontFamily: 'Newsreader',
       fontSize: 22,
       fontWeight: FontWeight.w500,
       height: 1.27,
@@ -35,7 +37,8 @@ class AppTypography {
   }
 
   static TextStyle quote({Color color = AppColors.onSurfaceVariant}) {
-    return GoogleFonts.newsreader(
+    return TextStyle(
+      fontFamily: 'Newsreader',
       fontSize: 18,
       fontStyle: FontStyle.italic,
       fontWeight: FontWeight.w400,
@@ -44,9 +47,10 @@ class AppTypography {
     );
   }
 
-  // Functional & Body - Manrope
+  // Functional & Body - Manrope (Bundled offline)
   static TextStyle headlineSm({Color color = AppColors.onSurface}) {
-    return GoogleFonts.manrope(
+    return TextStyle(
+      fontFamily: 'Manrope',
       fontSize: 17,
       fontWeight: FontWeight.w600,
       height: 1.4,
@@ -56,7 +60,8 @@ class AppTypography {
   }
 
   static TextStyle bodyLg({Color color = AppColors.onSurface}) {
-    return GoogleFonts.manrope(
+    return TextStyle(
+      fontFamily: 'Manrope',
       fontSize: 16,
       fontWeight: FontWeight.w400,
       height: 1.5,
@@ -65,7 +70,8 @@ class AppTypography {
   }
 
   static TextStyle bodyMd({Color color = AppColors.onSurface}) {
-    return GoogleFonts.manrope(
+    return TextStyle(
+      fontFamily: 'Manrope',
       fontSize: 14,
       fontWeight: FontWeight.w400,
       height: 1.5,
@@ -74,7 +80,8 @@ class AppTypography {
   }
 
   static TextStyle bodySm({Color color = AppColors.outline}) {
-    return GoogleFonts.manrope(
+    return TextStyle(
+      fontFamily: 'Manrope',
       fontSize: 12,
       fontWeight: FontWeight.w400,
       height: 1.4,
@@ -83,7 +90,8 @@ class AppTypography {
   }
 
   static TextStyle labelMd({Color color = AppColors.onSurfaceVariant}) {
-    return GoogleFonts.manrope(
+    return TextStyle(
+      fontFamily: 'Manrope',
       fontSize: 13,
       fontWeight: FontWeight.w600,
       height: 1.35,
@@ -93,7 +101,8 @@ class AppTypography {
   }
 
   static TextStyle labelSm({Color color = AppColors.outline}) {
-    return GoogleFonts.manrope(
+    return TextStyle(
+      fontFamily: 'Manrope',
       fontSize: 11,
       fontWeight: FontWeight.w600,
       height: 1.3,

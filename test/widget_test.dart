@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tend/controllers/checkin_controller.dart';
 import 'package:tend/controllers/feed_controller.dart';
 import 'package:tend/controllers/habit_controller.dart';
 import 'package:tend/controllers/network_controller.dart';
 import 'package:tend/main.dart';
 import 'package:tend/models/habit.dart';
+import 'package:tend/services/user_profile_service.dart';
 import 'package:tend/widgets/habit_item_tile.dart';
 import 'package:tend/widgets/tend_voice_button.dart';
 import 'days_test.dart';
@@ -14,6 +16,30 @@ import 'habit_tracker_test.dart';
 import 'network_test.dart';
 
 void main() {
+  setUp(() async {
+    UserProfileService.shared.resetForTest();
+    SharedPreferences.setMockInitialValues({'tend_user_name': 'Maya'});
+    await UserProfileService.shared.load();
+  });
+
+  testWidgets('First launch asks user for their preferred name and personalizes greeting',
+      (WidgetTester tester) async {
+    UserProfileService.shared.resetForTest();
+    SharedPreferences.setMockInitialValues({});
+
+    final habitCtrl = HabitController(repository: InMemoryHabitRepository());
+    await tester.pumpWidget(TendApp(habitController: habitCtrl));
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('Welcome to Tend'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'Saad');
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.tap(find.text('Begin my rhythm'));
+    await tester.pump(const Duration(milliseconds: 500));
+
+    expect(find.textContaining(', Saad'), findsOneWidget);
+  });
+
   testWidgets('TendApp renders Habit Tracker on Home Screen', (WidgetTester tester) async {
     final repo = InMemoryHabitRepository();
     final controller = HabitController(repository: repo);
@@ -32,7 +58,7 @@ void main() {
 
     // Verify main components render
     expect(find.byType(MaterialApp), findsOneWidget);
-    expect(find.text('Good morning, Elena'), findsOneWidget);
+    expect(find.textContaining(', Maya'), findsOneWidget);
     expect(find.text('Today’s Progress'), findsOneWidget);
     expect(find.text('Daily Rhythms'), findsOneWidget);
     expect(find.text('Morning stillness'), findsOneWidget);
@@ -63,7 +89,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 500));
 
     // Verify AI Habit Coach screen opened
-    expect(find.text('AI Habit Coach'), findsOneWidget);
+    expect(find.text('Rhythm Reflection'), findsOneWidget);
     expect(find.text('Ask your coach anything about your habits...'), findsOneWidget);
   });
 

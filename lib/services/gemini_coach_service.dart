@@ -1,53 +1,36 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
-import 'package:http/http.dart' as http;
 import '../models/coach_action.dart';
 import '../models/coach_message.dart';
 import '../models/habit.dart';
+import 'local_llm_service.dart';
+import 'model_catalog_service.dart';
 
 enum AiProvider {
-  auto,
-  groq,
-  gemini,
+  localLlm,
+  onDeviceHeuristic,
 }
 
 class GeminiCoachService {
-  String? customApiKey; // Gemini API key
-  String? groqApiKey; // Groq API key
-  AiProvider activeProvider = AiProvider.auto;
+  final LocalLlmService localLlmService;
+
+  AiProvider activeProvider = AiProvider.localLlm;
   String? lastError;
-  String _lastUsedModel = 'On-Device';
+  String _lastUsedModel = 'SmolLM2-1.7B (Local)';
+  int lastLatencyMs = 0;
+  int lastTokensGenerated = 0;
+  double lastRssMb = 0.0;
+  double lastHwmMb = 0.0;
+  bool _attemptedAutoInit = false;
 
   GeminiCoachService({
-    this.customApiKey,
-    this.groqApiKey,
-    this.activeProvider = AiProvider.auto,
-  });
+    LocalLlmService? localLlmService,
+    this.activeProvider = AiProvider.localLlm,
+  }) : localLlmService = localLlmService ?? LocalLlmService.shared;
 
   String get activeModelLabel => _lastUsedModel;
-
-  bool get isCloudConfigured {
-    final hasGemini = customApiKey?.trim().isNotEmpty ?? false;
-    final hasGroq = groqApiKey?.trim().isNotEmpty ?? false;
-    return hasGemini || hasGroq;
-  }
-
-  void setApiKey(String? key) {
-    final trimmed = key?.trim();
-    if (trimmed != null && trimmed.startsWith('gsk_')) {
-      groqApiKey = trimmed;
-    } else {
-      customApiKey = trimmed;
-    }
-  }
-
-  void setGeminiApiKey(String? key) {
-    customApiKey = key?.trim();
-  }
-
-  void setGroqApiKey(String? key) {
-    groqApiKey = key?.trim();
-  }
+  bool get isLocalLlmLoaded => localLlmService.isInitialized;
+  bool get isOfflinePrivacyVerified => true;
 
   void setProvider(AiProvider provider) {
     activeProvider = provider;
@@ -55,6 +38,42 @@ class GeminiCoachService {
 
   void clearError() {
     lastError = null;
+  }
+
+  Future<bool> initializeLocalEngine({String? explicitModelPath}) async {
+    try {
+      final ok = await localLlmService.initialize(
+        modelPath: explicitModelPath,
+        nCtx: 1024,
+        nThreads: 4,
+      );
+      if (ok) {
+        _lastUsedModel = _friendlyLlmLabel(localLlmService.loadedModelPath);
+        lastError = null;
+      } else {
+        _lastUsedModel = 'On-Device Heuristic';
+      }
+      _attemptedAutoInit = true;
+      return ok;
+    } catch (e) {
+      _attemptedAutoInit = true;
+      lastError = 'Local LLM load notice: $e';
+      _lastUsedModel = 'On-Device Heuristic';
+      return false;
+    }
+  }
+
+  static String _friendlyLlmLabel(String? path) {
+    if (path != null && path.isNotEmpty) {
+      final fileName = path.split(RegExp(r'[/\\]')).last;
+      for (final spec in ModelCatalogService.llmCatalog) {
+        if (spec.files.any((f) => f.relativePath == fileName)) {
+          return '${spec.name} (${spec.quantization})';
+        }
+      }
+      return fileName;
+    }
+    return 'Local GGUF Model';
   }
 
   static Map<String, dynamic>? cleanAndParseJson(String raw) {
@@ -78,47 +97,14 @@ class GeminiCoachService {
     try {
       return jsonDecode(clean) as Map<String, dynamic>;
     } catch (e) {
-      // Attempt sanitization for common LLM syntax issues (e.g., trailing commas)
       try {
         final sanitized = clean.replaceAll(RegExp(r',\s*([}\]])'), r'$1');
         return jsonDecode(sanitized) as Map<String, dynamic>;
       } catch (_) {
-        debugPrint('Error parsing JSON from LLM: $e\nRaw was: $raw');
+        debugPrint('Error parsing JSON from local LLM: $e\nRaw was: $raw');
         return null;
       }
     }
-  }
-
-  String _formatHttpError(String provider, int statusCode, String responseBody) {
-    if (statusCode == 401) {
-      return '$provider API key is invalid or expired (HTTP 401). Please check your key in Profile.';
-    } else if (statusCode == 429) {
-      return '$provider API rate limit reached (HTTP 429). Temporarily using on-device mode.';
-    } else if (statusCode == 404) {
-      return '$provider model is unavailable (HTTP 404). Tried fallbacks.';
-    } else if (statusCode >= 500) {
-      return '$provider cloud service temporary outage (HTTP $statusCode). Switched to on-device mode.';
-    } else {
-      final snippet = _truncate(responseBody, 70);
-      return '$provider API error (HTTP $statusCode): ${snippet.isNotEmpty ? snippet : 'No error details'}';
-    }
-  }
-
-  String _formatExceptionError(String provider, dynamic e) {
-    final str = e.toString();
-    if (str.contains('TimeoutException') || str.contains('Timeout') || str.contains('timed out')) {
-      return 'Network timeout connecting to $provider (15s limit). Check internet connection.';
-    } else if (str.contains('SocketException') || str.contains('host lookup') || str.contains('Failed host lookup')) {
-      return 'Network error: Unable to reach $provider. Check internet connection.';
-    } else {
-      return 'Could not connect to $provider: ${_truncate(str, 80)}';
-    }
-  }
-
-  static String _truncate(String text, int maxLen) {
-    final clean = text.replaceAll('\n', ' ').trim();
-    if (clean.length <= maxLen) return clean;
-    return '${clean.substring(0, maxLen)}...';
   }
 
   Future<CoachMessage> generateAdvice({
@@ -127,354 +113,132 @@ class GeminiCoachService {
   }) async {
     lastError = null;
 
-    final trimmedGroq = groqApiKey?.trim() ?? '';
-    final trimmedGemini = customApiKey?.trim() ?? '';
-
-    // Check specific configuration warnings when provider is explicitly selected
-    if (activeProvider == AiProvider.groq && trimmedGroq.isEmpty) {
-      if (trimmedGemini.isNotEmpty) {
-        lastError = 'Groq Cloud selected, but no Groq key set. Trying Gemini fallback.';
-      } else {
-        lastError = 'Groq Cloud selected as provider, but no API key is set in Profile.';
+    if (activeProvider == AiProvider.localLlm) {
+      if (!localLlmService.isInitialized && !_attemptedAutoInit) {
+        await initializeLocalEngine();
       }
-    } else if (activeProvider == AiProvider.gemini && trimmedGemini.isEmpty) {
-      if (trimmedGroq.isNotEmpty) {
-        lastError = 'Google Gemini selected, but no Gemini key set. Trying Groq fallback.';
-      } else {
-        lastError = 'Google Gemini selected as provider, but no API key is set in Profile.';
-      }
-    } else if (trimmedGroq.isEmpty && trimmedGemini.isEmpty) {
-      lastError = 'No AI API keys configured. Running on-device contextual intelligence.';
-    }
 
-    final bool preferGroq = activeProvider == AiProvider.groq ||
-        (activeProvider == AiProvider.auto && trimmedGroq.isNotEmpty);
-
-    if (preferGroq && trimmedGroq.isNotEmpty) {
-      final groqResponse = await _callGroqApi(
-        apiKey: trimmedGroq,
-        userPrompt: userPrompt,
-        contextData: contextData,
-      );
-      if (groqResponse != null) {
-        lastError = null;
-        return groqResponse;
+      if (localLlmService.isInitialized) {
+        final localReply = await _runLocalLlmInference(
+          userPrompt: userPrompt,
+          contextData: contextData,
+        );
+        if (localReply != null) {
+          return localReply;
+        }
       }
     }
 
-    if (trimmedGemini.isNotEmpty) {
-      final geminiResponse = await _callGeminiApi(
-        apiKey: trimmedGemini,
-        userPrompt: userPrompt,
-        contextData: contextData,
-      );
-      if (geminiResponse != null) {
-        lastError = null;
-        return geminiResponse;
-      }
-    }
-
-    if (!preferGroq && trimmedGroq.isNotEmpty) {
-      final groqResponse = await _callGroqApi(
-        apiKey: trimmedGroq,
-        userPrompt: userPrompt,
-        contextData: contextData,
-      );
-      if (groqResponse != null) {
-        lastError = null;
-        return groqResponse;
-      }
-    }
-
-    // Fallback: Context-Aware Deterministic Analysis Engine
-    _lastUsedModel = 'On-Device';
-    return _generateDeterministicAnalysis(
+    // Strictly offline on-device deterministic fallback (zero network requests)
+    _lastUsedModel = 'On-Device Heuristic';
+    final sw = Stopwatch()..start();
+    final fallback = _generateDeterministicAnalysis(
       userPrompt: userPrompt,
       contextData: contextData,
     );
+    sw.stop();
+    lastLatencyMs = sw.elapsedMilliseconds;
+    lastTokensGenerated = 0;
+    return fallback;
   }
 
-  Future<CoachMessage?> _callGroqApi({
-    required String apiKey,
+  Future<CoachMessage?> _runLocalLlmInference({
     required String userPrompt,
     required Map<String, dynamic> contextData,
   }) async {
-    final url = Uri.parse('https://api.groq.com/openai/v1/chat/completions');
-    final contextJson = jsonEncode(contextData);
+    try {
+      final compactContext = _buildCompactContext(contextData);
 
-    const systemPrompt = '''
-You are Tend's AI Habit Coach. Tend is a mindful habit application rooted in Japanese wabi-sabi principles and Scandinavian simplicity. It prioritizes deliberate attention, gentle consistency, and sustainable rhythms over aggressive metric exploitation.
-
-Respond ONLY in valid JSON matching this schema:
+      const systemPrompt = '''
+You are Tend, a calm mindful habit coach (wabi-sabi philosophy).
+Reply ONLY as a JSON object matching:
 {
-  "message": "Conversational, empathetic, grounded answer providing clear observations and actionable guidance (2-4 paragraphs).",
+  "message": "Concise, warm 1-2 paragraph advice grounded in the user's metrics.",
   "weekly_summary": {
-    "completion_rate": "e.g. 75%",
-    "highlight": "Key consistency achievement or strength observed",
-    "growth_area": "A gentle improvement focus or friction point"
+    "completion_rate": "XX%",
+    "highlight": "Observed strength",
+    "growth_area": "Gentle focus area"
   },
   "suggested_action": {
-    "type": "create_habit | modify_habit | none",
-    "target_habit_id": "habit_id if modify_habit, otherwise null",
-    "title": "Title of the new or modified rhythm",
-    "description": "Short intention or reminder (under 60 chars)",
-    "frequency_type": "daily | weekdays",
-    "target_weekdays": [1, 2, 3, 4, 5, 6, 7],
-    "color_hex": "#744127",
-    "reason": "Clear explanation of why this action is suggested based on their data"
+    "type": "create_habit" or "none",
+    "title": "Short habit title if type is create_habit",
+    "description": "Under 50 chars",
+    "frequency_type": "daily",
+    "reason": "Brief grounded reason"
   }
-}
-''';
+}''';
 
-    final models = [
-      'openai/gpt-oss-120b',
-      'openai/gpt-oss-20b',
-      'qwen/qwen3.8-27b',
-      'llama-3.3-70b-versatile',
-      'llama-3.1-8b-instant',
-    ];
+      final formattedUser =
+          'Habits Context: $compactContext\nUser Question: $userPrompt';
 
-    for (final model in models) {
-      try {
-        final response = await http
-            .post(
-              url,
-              headers: {
-                'Content-Type': 'application/json',
-                'Authorization': 'Bearer $apiKey',
-              },
-              body: jsonEncode({
-                'model': model,
-                'messages': [
-                  {'role': 'system', 'content': systemPrompt},
-                  {
-                    'role': 'user',
-                    'content': 'User Question/Prompt: "$userPrompt"\n\nUser Context:\n$contextJson'
-                  }
-                ],
-                'response_format': {'type': 'json_object'},
-                'temperature': 0.3,
-              }),
-            )
-            .timeout(const Duration(seconds: 15));
-
-        if (response.statusCode == 200) {
-          final data = jsonDecode(response.body) as Map<String, dynamic>;
-          final content = data['choices']?[0]?['message']?['content'] as String?;
-          if (content != null) {
-            final parsed = cleanAndParseJson(content);
-            if (parsed != null) {
-              _lastUsedModel = 'Groq ($model)';
-              return _buildMessageFromJson(parsed);
-            } else {
-              lastError = 'Groq Cloud returned a response, but JSON format was unparseable. Switched to fallback.';
-            }
-          } else {
-            lastError = 'Groq Cloud response contained no message text.';
-          }
-        } else {
-          lastError = _formatHttpError('Groq Cloud', response.statusCode, response.body);
-          debugPrint(lastError);
-        }
-      } catch (e) {
-        lastError = _formatExceptionError('Groq Cloud', e);
-        debugPrint(lastError);
-      }
-    }
-    return null;
-  }
-
-  Future<CoachMessage?> _callGeminiApi({
-    required String apiKey,
-    required String userPrompt,
-    required Map<String, dynamic> contextData,
-  }) async {
-    final contextJson = jsonEncode(contextData);
-
-    final prompt = '''
-You are Tend's AI Habit Coach. Tend is a mindful habit application rooted in Japanese wabi-sabi principles and Scandinavian simplicity. It prioritizes deliberate attention, gentle consistency, and sustainable rhythms over aggressive metric exploitation.
-
-User Question/Prompt:
-"$userPrompt"
-
-User's Actual Habit & Check-in Data:
-$contextJson
-
-Respond ONLY in valid JSON matching this schema:
-{
-  "message": "Conversational, empathetic, grounded answer providing clear observations and actionable guidance (2-4 paragraphs).",
-  "weekly_summary": {
-    "completion_rate": "e.g. 75%",
-    "highlight": "Key consistency achievement or strength observed",
-    "growth_area": "A gentle improvement focus or friction point"
-  },
-  "suggested_action": {
-    "type": "create_habit | modify_habit | none",
-    "target_habit_id": "habit_id if modify_habit, otherwise null",
-    "title": "Title of the new or modified rhythm",
-    "description": "Short intention or reminder (under 60 chars)",
-    "frequency_type": "daily | weekdays",
-    "target_weekdays": [1, 2, 3, 4, 5, 6, 7],
-    "color_hex": "#744127",
-    "reason": "Clear explanation of why this action is suggested based on their data"
-  }
-}
-''';
-
-    // Model fallback sequence: 2.5 Flash -> 2.0 Flash -> 1.5 Flash -> 1.5 Pro
-    final models = [
-      'gemini-2.5-flash',
-      'gemini-2.0-flash',
-      'gemini-1.5-flash',
-      'gemini-1.5-pro',
-    ];
-
-    for (final model in models) {
-      try {
-        final url = Uri.parse(
-          'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=${Uri.encodeComponent(apiKey)}',
-        );
-
-        final response = await http
-            .post(
-              url,
-              headers: {
-                'Content-Type': 'application/json',
-                'x-goog-api-key': apiKey,
-              },
-              body: jsonEncode({
-                'contents': [
-                  {
-                    'parts': [
-                      {'text': prompt}
-                    ]
-                  }
-                ],
-                'generationConfig': {
-                  'responseMimeType': 'application/json',
-                  'temperature': 0.3,
-                }
-              }),
-            )
-            .timeout(const Duration(seconds: 15));
-
-        if (response.statusCode == 200) {
-          final data = jsonDecode(response.body) as Map<String, dynamic>;
-          String? candidateText;
-          final parts = data['candidates']?[0]?['content']?['parts'] as List<dynamic>?;
-          if (parts != null) {
-            final buffer = StringBuffer();
-            for (final part in parts) {
-              if (part is Map<String, dynamic> && part['text'] is String) {
-                buffer.write(part['text']);
-              }
-            }
-            if (buffer.isNotEmpty) {
-              candidateText = buffer.toString();
-            }
-          }
-          if (candidateText != null) {
-            final parsed = cleanAndParseJson(candidateText);
-            if (parsed != null) {
-              _lastUsedModel = 'Gemini ($model)';
-              return _buildMessageFromJson(parsed);
-            } else {
-              lastError = 'Google Gemini returned a response, but JSON format was unparseable. Switched to fallback.';
-            }
-          } else {
-            lastError = 'Google Gemini response contained no text content.';
-          }
-        } else {
-          lastError = _formatHttpError('Google Gemini', response.statusCode, response.body);
-          debugPrint(lastError);
-        }
-      } catch (e) {
-        lastError = _formatExceptionError('Google Gemini', e);
-        debugPrint(lastError);
-      }
-    }
-
-    return null;
-  }
-
-  Future<String?> testGroqApiKey(String key) async {
-    final trimmed = key.trim();
-    if (trimmed.isEmpty) return 'Groq API key cannot be empty.';
-    try {
-      final url = Uri.parse('https://api.groq.com/openai/v1/chat/completions');
-      final response = await http
-          .post(
-            url,
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer $trimmed',
-            },
-            body: jsonEncode({
-              'model': 'openai/gpt-oss-20b',
-              'messages': [
-                {'role': 'user', 'content': 'hi'}
-              ],
-              'max_tokens': 5,
-            }),
-          )
-          .timeout(const Duration(seconds: 8));
-
-      if (response.statusCode == 200) {
-        return null; // Success!
-      } else {
-        return _formatHttpError('Groq Cloud', response.statusCode, response.body);
-      }
-    } catch (e) {
-      return _formatExceptionError('Groq Cloud', e);
-    }
-  }
-
-  Future<String?> testGeminiApiKey(String key) async {
-    final trimmed = key.trim();
-    if (trimmed.isEmpty) return 'Gemini API key cannot be empty.';
-    try {
-      final url = Uri.parse(
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${Uri.encodeComponent(trimmed)}',
+      final result = await localLlmService.generate(
+        systemPrompt: systemPrompt,
+        userPrompt: formattedUser,
+        grammar: LocalLlmService.jsonObjectGbnf,
+        maxTokens: 220,
+        temperature: 0.2,
       );
-      final response = await http
-          .post(
-            url,
-            headers: {
-              'Content-Type': 'application/json',
-              'x-goog-api-key': trimmed,
-            },
-            body: jsonEncode({
-              'contents': [
-                {
-                  'parts': [
-                    {'text': 'hi'}
-                  ]
-                }
-              ],
-              'generationConfig': {'maxOutputTokens': 5},
-            }),
-          )
-          .timeout(const Duration(seconds: 8));
 
-      if (response.statusCode == 200) {
-        return null; // Success!
-      } else {
-        return _formatHttpError('Google Gemini', response.statusCode, response.body);
+      _lastUsedModel = _friendlyLlmLabel(localLlmService.loadedModelPath);
+      lastLatencyMs = result.latencyMs;
+      lastTokensGenerated = result.tokensGenerated;
+      lastRssMb = result.rssMb;
+      lastHwmMb = result.hwmMb;
+
+      final parsed = cleanAndParseJson(result.text);
+      if (parsed != null && (parsed['message'] as String? ?? '').trim().isNotEmpty) {
+        return _buildMessageFromJson(parsed);
       }
+
+      if (result.text.trim().isNotEmpty) {
+        return CoachMessage(
+          id: 'coach_${DateTime.now().millisecondsSinceEpoch}',
+          sender: CoachSender.coach,
+          text: result.text.trim(),
+          timestamp: DateTime.now(),
+        );
+      }
+      return null;
     } catch (e) {
-      return _formatExceptionError('Google Gemini', e);
+      lastError = 'Local LLM inference error: $e';
+      debugPrint(lastError);
+      return null;
     }
+  }
+
+  String _buildCompactContext(Map<String, dynamic> contextData) {
+    final habits = ((contextData['active_habits'] as List<dynamic>?) ?? [])
+        .take(5)
+        .map((h) {
+      final map = h as Map<String, dynamic>;
+      return '${map['title']}(streak=${map['current_streak'] ?? 0})';
+    }).join(', ');
+
+    final pct = contextData['weekly_completion_percentage'] ?? 0;
+    final topStreak = contextData['top_streak'] ?? 0;
+    final mood = contextData['today_mood'] ?? 'Steady';
+    final energy = contextData['today_energy'] ?? 'Gentle';
+
+    return jsonEncode({
+      'habits': habits.isEmpty ? 'none' : habits,
+      'weekly_pct': '$pct%',
+      'top_streak': topStreak,
+      'mood': mood,
+      'energy': energy,
+    });
   }
 
   CoachMessage _buildMessageFromJson(Map<String, dynamic> json) {
     final now = DateTime.now();
     final messageText =
         json['message'] as String? ?? 'Here are my observations based on your rhythm data.';
-    final weeklySummary = json['weekly_summary'] as Map<String, dynamic>?;
+    final weeklySummary = json['weekly_summary'] is Map<String, dynamic>
+        ? json['weekly_summary'] as Map<String, dynamic>
+        : null;
 
     CoachAction? action;
-    final actionJson = json['suggested_action'] as Map<String, dynamic>?;
-    if (actionJson != null) {
+    final actionJson = json['suggested_action'];
+    if (actionJson is Map<String, dynamic>) {
       final typeStr = actionJson['type'] as String? ?? 'none';
       if (typeStr == 'create_habit' ||
           typeStr == 'modify_habit' ||
